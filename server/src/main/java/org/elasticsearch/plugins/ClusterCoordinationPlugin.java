@@ -21,6 +21,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.gateway.PersistedClusterStateService;
+import org.elasticsearch.monitor.NodeHealthService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -39,6 +40,16 @@ public interface ClusterCoordinationPlugin {
      * {@link IllegalStateException} if the node and the cluster-state are incompatible.
      */
     default BiConsumer<DiscoveryNode, ClusterState> getJoinValidator() {
+        return null;
+    }
+
+    /**
+     * Returns a check of this node's own health, or {@code null}. While any check reports the node as unhealthy, it doesn't join a
+     * cluster or take part in elections, fails the elected master's follower checks so that it's removed from the cluster, and if it's
+     * the elected master, fails its followers' leader checks so that they elect another. Called often, possibly concurrently, so it must
+     * be cheap and thread-safe.
+     */
+    default NodeHealthService getNodeHealthService() {
         return null;
     }
 

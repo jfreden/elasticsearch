@@ -20,6 +20,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.features.NodeFeature;
 import org.elasticsearch.health.HealthIndicatorService;
+import org.elasticsearch.monitor.NodeHealthService;
+import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.node.PluginComponentBinding;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ClusterCoordinationPlugin;
@@ -56,6 +58,11 @@ public class EncryptionPlugin extends Plugin
         ReloadablePlugin,
         HealthPlugin,
         ClusterCoordinationPlugin {
+
+    private static final StatusInfo CAN_PERSIST_KEY = new StatusInfo(
+        StatusInfo.Status.HEALTHY,
+        "can persist the cluster state encryption key"
+    );
 
     private final List<EncryptedDataHandlerProvider> encryptedDataHandlerProviders = new ArrayList<>();
     private final SetOnce<KeyRotationCoordinator> coordinator = new SetOnce<>();
@@ -188,13 +195,34 @@ public class EncryptionPlugin extends Plugin
             throw new IllegalStateException(
                 "this node cannot join the cluster: the cluster uses a cluster state encryption key and the node cannot persist it ("
                     + wrapFailure
-                    + "). Configure ["
-                    + ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY
-                    + "] and the matching ["
-                    + ProjectEncryptionKeyPasswordSettings.PASSWORD_PREFIX
-                    + "<id>] secure setting in its keystore, then restart it or reload its secure settings"
+                    + "). "
+                    + ProjectEncryptionKeyPasswordSettings.CONFIGURE_PASSWORD
             );
         }
+    }
+
+    /**
+     * Reports this node as unhealthy once it has failed to persist a cluster state with the key, so that it leaves the cluster and stops
+     * trying to join until it has a password. This covers nodes the join validator can't stop: master-eligible nodes that join during an
+     * election, and nodes validated against a state from before the key was installed.
+     */
+    @Override
+    public NodeHealthService getNodeHealthService() {
+        return persistsClusterState ? this::keyPersistHealth : null;
+    }
+
+    private StatusInfo keyPersistHealth() {
+        String failure = pekEncryption.keyPersistFailure();
+        if (failure == null) {
+            return CAN_PERSIST_KEY;
+        }
+        return new StatusInfo(
+            StatusInfo.Status.UNHEALTHY,
+            "this node cannot persist the cluster state encryption key ("
+                + failure
+                + "). "
+                + ProjectEncryptionKeyPasswordSettings.CONFIGURE_PASSWORD
+        );
     }
 
     /**

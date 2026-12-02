@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.encryption;
 
+import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
@@ -18,15 +19,22 @@ import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.project.DefaultProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.features.FeatureService;
+import org.elasticsearch.monitor.NodeHealthService;
+import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.node.NodeRoleSettings;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.encryption.ProjectEncryptionKeyMetadata.KeyEntry;
 import org.junit.Before;
 
@@ -40,7 +48,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * The joining node's own join validator, which keeps a node that can't persist the key out of a cluster that has one, and secure settings
+ * The join validator and health check, which keep a node that can't persist the key out of a cluster that has one, and secure settings
  * reloads. The cluster service and plugin services are mocked, since only the cluster state they return matters here.
  */
 public class EncryptionPluginTests extends ESTestCase {
@@ -101,11 +109,27 @@ public class EncryptionPluginTests extends ESTestCase {
         plugin.getJoinValidator().accept(localNode, stateWith(key()));
     }
 
+    public void testNodeIsUnhealthyAfterFailingToPersistKeyUntilItHasPassword() throws IOException {
+        NodeHealthService health = plugin.getNodeHealthService();
+        assertEquals(StatusInfo.Status.HEALTHY, health.getHealth().getStatus());
+
+        ProjectEncryptionKeyMetadata received = receivedByThisNode(key());
+        ToXContent.Params gatewayParams = new ToXContent.MapParams(Map.of(Metadata.CONTEXT_MODE_PARAM, Metadata.CONTEXT_MODE_GATEWAY));
+        expectThrows(ElasticsearchException.class, () -> received.toXContentChunked(gatewayParams));
+        StatusInfo unhealthy = health.getHealth();
+        assertEquals(StatusInfo.Status.UNHEALTHY, unhealthy.getStatus());
+        assertThat(unhealthy.getInfo(), containsString(ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY));
+
+        plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
+        assertEquals(StatusInfo.Status.HEALTHY, health.getHealth().getStatus());
+    }
+
     /** A node that doesn't persist cluster state, such as a coordinating-only node, needs no password, so it can reload it away. */
     public void testPasswordCanBeReloadedAwayOnNodeThatDoesNotPersistClusterState() {
         plugin = new EncryptionPlugin(Settings.builder().putList(NodeRoleSettings.NODE_ROLES_SETTING.getKey()).build());
         plugin.createComponents(pluginServices());
         assertNull(plugin.getJoinValidator());
+        assertNull(plugin.getNodeHealthService());
 
         plugin.reload(EncryptionIntegTestUtils.passwordSettings("v1", "test-password-fips"));
         plugin.reload(Settings.EMPTY);
@@ -127,6 +151,17 @@ public class EncryptionPluginTests extends ESTestCase {
             EncryptionIntegTestUtils.withClusterSecrets(state.get(), ProjectEncryptionKeyPasswordSettings.ACTIVE_PASSWORD_ID_KEY, "v1")
         );
         plugin.reload(Settings.EMPTY);
+    }
+
+    /** Reads {@code key} as this node does from a publication, so that it wraps the key with this node's password. */
+    private ProjectEncryptionKeyMetadata receivedByThisNode(ProjectEncryptionKeyMetadata key) throws IOException {
+        NamedWriteableRegistry registry = new NamedWriteableRegistry(plugin.getNamedWriteables());
+        try (BytesStreamOutput out = new BytesStreamOutput()) {
+            out.writeNamedWriteable(key);
+            try (StreamInput in = new NamedWriteableAwareStreamInput(out.bytes().streamInput(), registry)) {
+                return (ProjectEncryptionKeyMetadata) in.readNamedWriteable(Metadata.ProjectCustom.class);
+            }
+        }
     }
 
     private static ProjectEncryptionKeyMetadata key() {

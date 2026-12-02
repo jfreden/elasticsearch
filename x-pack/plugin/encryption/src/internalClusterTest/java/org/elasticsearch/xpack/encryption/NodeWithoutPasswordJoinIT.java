@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.encryption;
 import org.elasticsearch.cluster.coordination.JoinHelper;
 import org.elasticsearch.cluster.coordination.JoinValidationService;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -22,8 +23,9 @@ import java.util.concurrent.TimeUnit;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
- * Once the cluster has a key, a data node without a password is refused by its own join validator, and joins once it has one. Passwords
- * are added with a secure settings reload rather than at startup, so that a restart drops them.
+ * Once the cluster has a key, a data node without a password is refused by its own join validator, or leaves the cluster if it got in
+ * anyway, and joins once it has one. Passwords are added with a secure settings reload rather than at startup, so that a restart drops
+ * them.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, autoManageMasterNodes = false)
 public class NodeWithoutPasswordJoinIT extends ESIntegTestCase {
@@ -69,15 +71,47 @@ public class NodeWithoutPasswordJoinIT extends ESIntegTestCase {
         ensureStableCluster(2);
     }
 
+    public void testNodeAdmittedWithoutPasswordLeavesUntilItHasOne() throws Exception {
+        internalCluster().setBootstrapMasterNodeIndex(0);
+        // so that the restarted node is validated against the state cached when it first joined, from before the key was installed
+        String master = internalCluster().startMasterOnlyNode(
+            Settings.builder().put(JoinValidationService.JOIN_VALIDATION_CACHE_TIMEOUT_SETTING.getKey(), "10m").build()
+        );
+        String dataNode = internalCluster().startDataOnlyNode();
+        ensureStableCluster(2);
+
+        internalCluster().restartNode(dataNode, new InternalTestCluster.RestartCallback() {
+            @Override
+            public Settings onNodeStopped(String nodeName) throws Exception {
+                reload(master);
+                assertBusy(() -> assertThat(key(master), notNullValue()), 30, TimeUnit.SECONDS);
+                return Settings.EMPTY;
+            }
+
+            @Override
+            public boolean validateClusterForming() {
+                return false;
+            }
+        });
+
+        assertBusy(() -> {
+            assertEquals(1, internalCluster().clusterService(master).state().nodes().size());
+            assertEquals(StatusInfo.Status.UNHEALTHY, plugin(dataNode).getNodeHealthService().getHealth().getStatus());
+        }, 30, TimeUnit.SECONDS);
+
+        reload(dataNode);
+        ensureStableCluster(2);
+    }
+
     private static ProjectEncryptionKeyMetadata key(String node) {
         return internalCluster().clusterService(node).state().metadata().getSingleProjectCustom(ProjectEncryptionKeyMetadata.TYPE);
     }
 
     private static void reload(String node) {
-        internalCluster().getInstance(PluginsService.class, node)
-            .filterPlugins(EncryptionPlugin.class)
-            .findFirst()
-            .orElseThrow()
-            .reload(EncryptionIntegTestUtils.passwordSettings("v1", "encryption-test-password"));
+        plugin(node).reload(EncryptionIntegTestUtils.passwordSettings("v1", "encryption-test-password"));
+    }
+
+    private static EncryptionPlugin plugin(String node) {
+        return internalCluster().getInstance(PluginsService.class, node).filterPlugins(EncryptionPlugin.class).findFirst().orElseThrow();
     }
 }

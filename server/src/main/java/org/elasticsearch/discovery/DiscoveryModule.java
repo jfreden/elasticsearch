@@ -39,6 +39,7 @@ import org.elasticsearch.gateway.GatewayMetaState;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.injection.guice.AbstractModule;
 import org.elasticsearch.monitor.NodeHealthService;
+import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.plugins.ClusterCoordinationPlugin;
 import org.elasticsearch.plugins.DiscoveryPlugin;
 import org.elasticsearch.transport.TransportService;
@@ -51,6 +52,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
@@ -190,7 +192,7 @@ public class DiscoveryModule extends AbstractModule {
                 new Random(Randomness.get().nextLong()),
                 rerouteService,
                 electionStrategy,
-                nodeHealthService,
+                getNodeHealthService(nodeHealthService, clusterCoordinationPlugins),
                 circuitBreakerService,
                 reconfigurator,
                 leaderHeartbeatService,
@@ -204,6 +206,29 @@ public class DiscoveryModule extends AbstractModule {
         }
 
         logger.info("using discovery type [{}] and seed hosts providers {}", discoveryType, seedProviderNames);
+    }
+
+    // visible for testing
+    static NodeHealthService getNodeHealthService(
+        NodeHealthService nodeHealthService,
+        List<ClusterCoordinationPlugin> clusterCoordinationPlugins
+    ) {
+        final var pluginServices = clusterCoordinationPlugins.stream()
+            .map(ClusterCoordinationPlugin::getNodeHealthService)
+            .filter(Objects::nonNull)
+            .toList();
+        if (pluginServices.isEmpty()) {
+            return nodeHealthService;
+        }
+        return () -> {
+            for (NodeHealthService service : pluginServices) {
+                final StatusInfo statusInfo = service.getHealth();
+                if (statusInfo.getStatus() == StatusInfo.Status.UNHEALTHY) {
+                    return statusInfo;
+                }
+            }
+            return nodeHealthService.getHealth();
+        };
     }
 
     // visible for testing

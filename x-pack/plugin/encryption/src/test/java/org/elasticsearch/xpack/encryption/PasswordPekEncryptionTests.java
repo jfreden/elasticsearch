@@ -136,4 +136,16 @@ public class PasswordPekEncryptionTests extends ESTestCase {
         // New wrapped bytes unwrap correctly.
         assertThat(enc.unwrap(wrappedNew.wrapped(), wrappedNew.passwordId()), equalTo(plaintext));
     }
+
+    public void testKeyPersistFailureOnlyAfterAFailedPersistAndUntilThePasswordIsConfigured() {
+        AtomicReference<Settings> settingsRef = new AtomicReference<>(Settings.EMPTY);
+        PasswordPekEncryption enc = new PasswordPekEncryption(settingsRef::get);
+        assertNull(enc.keyPersistFailure());
+
+        enc.onWrapForGatewayFailed(new ElasticsearchException("test"));
+        assertNotNull(enc.keyPersistFailure());
+
+        settingsRef.set(settingsWithPassword("v1", "password-fips-ok-v1"));
+        assertNull(enc.keyPersistFailure());
+    }
 }

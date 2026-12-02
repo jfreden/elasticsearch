@@ -30,6 +30,8 @@ import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.gateway.GatewayMetaState;
 import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
+import org.elasticsearch.monitor.NodeHealthService;
+import org.elasticsearch.monitor.StatusInfo;
 import org.elasticsearch.plugins.ClusterCoordinationPlugin;
 import org.elasticsearch.plugins.DiscoveryPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -47,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -221,6 +224,33 @@ public class DiscoveryModuleTests extends ESTestCase {
         Collection<BiConsumer<DiscoveryNode, ClusterState>> onJoinValidators = coordinator.getOnJoinValidators();
         assertEquals(2, onJoinValidators.size());
         assertTrue(onJoinValidators.contains(consumer));
+    }
+
+    public void testNodeHealthServiceIsUnhealthyIfAnyCheckIs() {
+        StatusInfo healthy = new StatusInfo(StatusInfo.Status.HEALTHY, "healthy");
+        AtomicReference<StatusInfo> fsStatus = new AtomicReference<>(healthy);
+        AtomicReference<StatusInfo> pluginStatus = new AtomicReference<>(healthy);
+        NodeHealthService fs = fsStatus::get;
+        ClusterCoordinationPlugin plugin = new ClusterCoordinationPlugin() {
+            @Override
+            public NodeHealthService getNodeHealthService() {
+                return pluginStatus::get;
+            }
+        };
+
+        assertSame(fs, DiscoveryModule.getNodeHealthService(fs, List.of(new ClusterCoordinationPlugin() {})));
+
+        NodeHealthService combined = DiscoveryModule.getNodeHealthService(fs, List.of(plugin));
+        assertSame(healthy, combined.getHealth());
+
+        StatusInfo fsUnhealthy = new StatusInfo(StatusInfo.Status.UNHEALTHY, "fs unhealthy");
+        fsStatus.set(fsUnhealthy);
+        assertSame(fsUnhealthy, combined.getHealth());
+
+        StatusInfo pluginUnhealthy = new StatusInfo(StatusInfo.Status.UNHEALTHY, "plugin unhealthy");
+        fsStatus.set(healthy);
+        pluginStatus.set(pluginUnhealthy);
+        assertSame(pluginUnhealthy, combined.getHealth());
     }
 
     public void testRejectsMultipleReconfigurators() {

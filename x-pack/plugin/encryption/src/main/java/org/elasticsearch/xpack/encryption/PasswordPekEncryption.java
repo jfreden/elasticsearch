@@ -6,6 +6,8 @@
  */
 package org.elasticsearch.xpack.encryption;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
@@ -16,6 +18,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 
 /**
@@ -27,9 +30,12 @@ import java.util.function.Supplier;
  */
 final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEncryption {
 
+    private static final Logger logger = LogManager.getLogger(PasswordPekEncryption.class);
+
     private final Supplier<Settings> settingsSupplier;
     private Settings checkedSettings;
     private String wrapFailure;
+    private final AtomicBoolean wrapForGatewayFailed = new AtomicBoolean();
 
     PasswordPekEncryption(Supplier<Settings> settingsSupplier) {
         this.settingsSupplier = settingsSupplier;
@@ -73,6 +79,26 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
             checkedSettings = settings;
         }
         return wrapFailure;
+    }
+
+    @Override
+    public void onWrapForGatewayFailed(Exception e) {
+        if (wrapForGatewayFailed.compareAndSet(false, true)) {
+            logger.warn(
+                "this node failed to persist the cluster state encryption key ({}) and will leave the cluster until it can. {}",
+                e.getMessage(),
+                ProjectEncryptionKeyPasswordSettings.CONFIGURE_PASSWORD
+            );
+        }
+    }
+
+    /**
+     * Returns why this node can't persist the key, if it has already failed to persist a cluster state with one, or {@code null}.
+     * Becomes {@code null} again once the node has a password it can wrap the key with.
+     */
+    @Nullable
+    String keyPersistFailure() {
+        return wrapForGatewayFailed.get() ? wrapForGatewayFailure() : null;
     }
 
     @Override
